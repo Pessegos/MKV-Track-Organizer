@@ -2902,6 +2902,10 @@ def ensure_not_cancelled(cancel_callback: Callable[[], bool] | None = None) -> N
         raise OrganizerCancelled("Operation cancelled.")
 
 
+# Windows builds of MKVToolNix accept "en"; Linux/macOS builds only list locale names.
+MKVTOOLNIX_UI_LANGUAGE = "en" if os.name == "nt" else "en_US"
+
+
 def command_with_mkvtoolnix_ui_language(command: list[str]) -> list[str]:
     if "--ui-language" in command:
         return command
@@ -2910,7 +2914,7 @@ def command_with_mkvtoolnix_ui_language(command: list[str]) -> list[str]:
     if executable not in {"mkvmerge", "mkvextract", "mkvpropedit"}:
         return command
 
-    return [command[0], "--ui-language", "en", *command[1:]]
+    return [command[0], "--ui-language", MKVTOOLNIX_UI_LANGUAGE, *command[1:]]
 
 
 def terminate_process(process: subprocess.Popen) -> None:
@@ -5997,8 +6001,16 @@ def build_mkvmerge_command(
     if disable_track_statistics_tags:
         command.append("--disable-track-statistics-tags")
     input_paths = [input_path] if isinstance(input_path, Path) else list(input_path)
+    primary_source_index = next(
+        (track.source_index for track in sorted(videos, key=lambda item: item.order) if not track.drop),
+        0,
+    )
 
     for source_index, source_path in enumerate(input_paths):
+        if len(input_paths) > 1 and source_index != primary_source_index:
+            # Chapters and global tags come from the main source only: mkvmerge would otherwise
+            # combine chapter lists, and --sync does not move chapters of a delayed source.
+            command.extend(["--no-chapters", "--no-global-tags"])
         source_videos = [track for track in videos if track.source_index == source_index]
         source_audio = [track for track in audio_tracks if track.source_index == source_index]
         source_subtitles = [track for track in subtitles if track.source_index == source_index]

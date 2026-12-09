@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -507,6 +508,10 @@ def choose_stream_pair(
 # ---------------------------------------------------------------------------
 
 
+SEEK_PREROLL_SECONDS = 1.5
+_PTS_PATTERN = re.compile(r"\bpts_time:\s*(-?\d+(?:\.\d+)?)")
+
+
 def decode_window(
     media: MediaInfo,
     stream: StreamInfo,
@@ -518,36 +523,63 @@ def decode_window(
 ) -> tuple[np.ndarray, float]:
     """Decode mono analysis audio starting at a presentation timestamp.
 
-    FFmpeg's input ``-ss`` is relative to the container start time, so it is
-    converted here. Returns the samples and the presentation timestamp of the
-    first sample, which differs from ``start_seconds`` when clamped at 0.
+    FFmpeg's Matroska seeking can land a few audio frames after the requested
+    position (seen with multi-track audio-only files), and accurate seeking
+    cannot recover from that. So decoding starts a little earlier without
+    trimming, the real timestamp of the first decoded frame is read from
+    ``ashowinfo``, and the samples are trimmed here. Returns the samples and
+    the presentation timestamp of the first returned sample.
     """
+    # Keyframe/cue spacing can make the demuxer land several seconds early; that only costs
+    # decode time. Landing late (a few frames, seen with audio-only files) is what the
+    # first-frame timestamp below corrects for.
     ffmpeg = core.resolve_binary("ffmpeg", ffmpeg_path)
-    seek = max(0.0, start_seconds - media.start_seconds)
+    seek = max(0.0, start_seconds - media.start_seconds - SEEK_PREROLL_SECONDS)
+    # With -copyts the output end is an absolute presentation timestamp, so the window ends at
+    # the same place however far before the target the demuxer landed (keyframe/cue spacing).
+    end_seconds = start_seconds + duration_seconds + 0.25
+    filters = ["ashowinfo"]
+    if channel_mode == "front" and (stream.channels or 0) >= 2:
+        filters.append("pan=mono|c0=0.5*c0+0.5*c1")
     command = [
         str(ffmpeg),
         "-hide_banner",
         "-nostdin",
         "-loglevel",
-        "error",
+        "info",
+        "-noaccurate_seek",
         "-ss",
         f"{seek:.6f}",
+        "-copyts",
         "-i",
         str(media.path),
         "-map",
         f"0:a:{stream.relative_index}",
-        "-t",
-        f"{duration_seconds:.6f}",
+        "-to",
+        f"{end_seconds:.6f}",
         "-vn",
         "-sn",
         "-dn",
+        "-af",
+        ",".join(filters),
+        "-ac",
+        "1",
+        "-ar",
+        str(ANALYSIS_SAMPLE_RATE),
+        "-f",
+        "f32le",
+        "-",
     ]
-    if channel_mode == "front" and (stream.channels or 0) >= 2:
-        command.extend(["-af", "pan=mono|c0=0.5*c0+0.5*c1"])
-    command.extend(["-ac", "1", "-ar", str(ANALYSIS_SAMPLE_RATE), "-f", "f32le", "-"])
     result = core.run_capture(command, cancel_callback)
     samples = np.frombuffer(result.stdout, dtype=np.float32).astype(np.float64)
-    return samples, media.start_seconds + seek
+    match = _PTS_PATTERN.search(result.stderr.decode("utf-8", errors="replace"))
+    first_pts = float(match.group(1)) if match else media.start_seconds + seek
+    drop = int(round((start_seconds - first_pts) * ANALYSIS_SAMPLE_RATE))
+    if drop > 0:
+        samples = samples[drop:]
+        first_pts += drop / ANALYSIS_SAMPLE_RATE
+    keep = int(round(duration_seconds * ANALYSIS_SAMPLE_RATE))
+    return samples[:keep], first_pts
 
 
 def loudness_envelope(audio: np.ndarray, sample_rate: int = ANALYSIS_SAMPLE_RATE) -> np.ndarray:

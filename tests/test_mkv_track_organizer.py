@@ -1032,7 +1032,7 @@ def test_mkvmerge_command_excludes_dropped_subtitles(tmp_path: Path) -> None:
         audio_tracks=[],
         subtitles=[kept, dropped],
     )
-    assert command[:3] == ["mkvmerge", "--ui-language", "en"]
+    assert command[:3] == ["mkvmerge", "--ui-language", m.MKVTOOLNIX_UI_LANGUAGE]
     assert "--subtitle-tracks" in command
     assert command[command.index("--subtitle-tracks") + 1] == "1"
     assert "2:English" not in command
@@ -1190,6 +1190,9 @@ def test_mkvmerge_command_places_merge_sync_before_the_dub_file(tmp_path: Path) 
     sync_positions = [index for index, value in enumerate(command) if value == "--sync"]
     assert [command[index + 1] for index in sync_positions] == ["1:-1200,1.001"]
     assert command.index(str(remux_path)) < sync_positions[0] < command.index(str(dubs_path))
+    no_chapters = [index for index, value in enumerate(command) if value == "--no-chapters"]
+    assert len(no_chapters) == 1
+    assert command.index(str(remux_path)) < no_chapters[0] < command.index(str(dubs_path))
 
 
 def test_mkvmerge_command_applies_audio_and_subtitle_delays(tmp_path: Path) -> None:
@@ -1636,7 +1639,7 @@ def test_metadata_edit_plan_allows_metadata_only_language_and_name_change(tmp_pa
     assert len(plan.edits) == 1
     assert plan.edits[0].properties["language-ietf"] == "es-419"
     assert plan.edits[0].properties["name"] == "Spanish (Latin American)"
-    assert command[:3] == ["mkvpropedit", "--ui-language", "en"]
+    assert command[:3] == ["mkvpropedit", "--ui-language", m.MKVTOOLNIX_UI_LANGUAGE]
     assert "--edit" in command
     assert "track:@3" in command
     assert "language-ietf=es-419" in command
