@@ -420,6 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--analyze-only", action="store_true", help="Only print the sync analysis and track plan.")
     parser.add_argument("--dry-run", action="store_true", help="Plan the merged remux without writing it.")
     parser.add_argument("--force", action="store_true", help="Remux even when confidence is low.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace the merged MKV if it already exists.")
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--keep-duplicate-languages", action="store_true")
     parser.add_argument("--keep-audio-description", action="store_true")
@@ -445,6 +446,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.output_dir:
         args.output_dir = options.output_dir
     args.dry_run = bool(options.dry_run)
+    if options.overwrite:
+        args.overwrite = True
+        args.skip_existing = False
     mkvmerge = organizer.resolve_tool_path(
         args.mkvmerge, "mkvmerge", "MKVMERGE", organizer.common_mkvtoolnix_paths("mkvmerge.exe")
     )
