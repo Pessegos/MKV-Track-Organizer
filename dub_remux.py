@@ -10,6 +10,7 @@ left out by default; the caller can change any decision before running.
 from __future__ import annotations
 
 import argparse
+import copy
 import re
 import sys
 from dataclasses import dataclass, field
@@ -109,6 +110,8 @@ def _is_commentary(track: organizer.TrackInfo) -> bool:
 
 def _subtitle_kind(track: organizer.TrackInfo) -> str:
     text = _role_text(track)
+    if organizer.subtitle_name_suggests_sing_along(track):
+        return "singalong"
     if track.forced or organizer.track_property_enabled(track, "forced_track", "forced") or re.search(r"\bforced\b|\bforcad|\bforzad", text):
         return "forced"
     if organizer.track_property_enabled(track, "flag_hearing_impaired", "hearing_impaired") or re.search(
@@ -226,6 +229,176 @@ def plan_summary_lines(plan: DubRemuxPlan) -> list[str]:
     return lines
 
 
+class DubRemuxError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class PreviewTrack:
+    """One track as the Organizer will write it (or leave it out) in the merged MKV."""
+
+    source_index: int
+    track_type: str
+    track_id: int
+    language: str
+    name: str
+    original_name: str
+    codec: str
+    include: bool
+    default: bool = False
+    forced: bool = False
+    flags: tuple[str, ...] = ()
+    reason: str = ""
+    position: int | None = None
+
+    @property
+    def key(self) -> tuple[int, str, int]:
+        return (self.source_index, self.track_type, self.track_id)
+
+
+@dataclass
+class DubRemuxPreview:
+    tracks: list[PreviewTrack]
+    output_path: Path | None = None
+    command_text: str = ""
+
+    @property
+    def kept(self) -> list[PreviewTrack]:
+        return [track for track in self.tracks if track.include]
+
+
+ROLE_FLAGS = {"sdh": "SDH", "commentary": "Commentary", "singalong": "Sing-along"}
+TYPE_ORDER = {"video": 0, "audio": 1, "subtitles": 2}
+
+
+def configure_output(args: argparse.Namespace, output_dir: Path | None) -> argparse.Namespace:
+    """Write the merged MKV to output_dir (default: the Organizer's _sorted folder) with no suffix."""
+    args.output_dir = output_dir
+    args.output_suffix = ""
+    args.skip_existing = False
+    return args
+
+
+def track_order_from_command(command: Sequence[str]) -> dict[tuple[int, int], int]:
+    order: dict[tuple[int, int], int] = {}
+    for index, value in enumerate(command[:-1]):
+        if value == "--track-order":
+            for position, item in enumerate(str(command[index + 1]).split(",")):
+                source, _, track = item.partition(":")
+                if source.strip().isdigit() and track.strip().isdigit():
+                    order[(int(source), int(track))] = position
+    return order
+
+
+def _organizer_drop_reason(data: dict[str, Any]) -> str:
+    if data.get("duplicate_of_id") is not None and data.get("duplicate_reason"):
+        return f"duplicate ({data['duplicate_reason']})"
+    if data.get("role") == "empty":
+        return "empty subtitle"
+    if data.get("type") == "video" and data.get("source_index"):
+        return "video comes from the remux"
+    reason = data.get("duplicate_reason") or data.get("probable_duplicate_reason") or data.get("role_reason")
+    return str(reason or "left out by the Organizer rules")
+
+
+def preview_from_report(plan: DubRemuxPlan, report: dict[str, Any]) -> DubRemuxPreview:
+    decisions = {
+        (decision.source_index, decision.track_type, decision.track_id): decision for decision in plan.decisions
+    }
+    order = track_order_from_command(report.get("command") or [])
+    tracks: list[PreviewTrack] = []
+    for track_type in ("video", "audio", "subtitles"):
+        for data in (report.get("tracks") or {}).get(track_type, []):
+            source_index = int(data.get("source_index") or 0)
+            track_id = int(data["id"])
+            decision = decisions.get((source_index, track_type, track_id))
+            include = not data.get("drop")
+            if include:
+                reason = decision.reason if decision else ""
+            elif decision is not None and not decision.include:
+                reason = decision.reason
+            else:
+                reason = _organizer_drop_reason(data)
+            flags: list[str] = []
+            if include:
+                if data.get("default"):
+                    flags.append("Default")
+                if data.get("forced"):
+                    flags.append("Forced")
+                role_flag = ROLE_FLAGS.get(str(data.get("role") or ""))
+                if role_flag:
+                    flags.append(role_flag)
+                elif track_type == "audio" and re.search(
+                    r"\bcommentar", f"{data.get('name') or ''} {data.get('original_name') or ''}".lower()
+                ):
+                    flags.append("Commentary")
+            tracks.append(
+                PreviewTrack(
+                    source_index=source_index,
+                    track_type=track_type,
+                    track_id=track_id,
+                    language=str(data.get("output_language") or data.get("input_language") or ""),
+                    name=str(data.get("original_name") or "") if track_type == "video" else str(data.get("name") or ""),
+                    original_name=str(data.get("original_name") or ""),
+                    codec=str(data.get("codec") or ""),
+                    include=include,
+                    default=bool(data.get("default")) and include,
+                    forced=bool(data.get("forced")) and include,
+                    flags=tuple(flags),
+                    reason=reason,
+                    position=order.get((source_index, track_id)) if include else None,
+                )
+            )
+    tracks.sort(
+        key=lambda item: (
+            0 if item.include else 1,
+            item.position if item.position is not None else 10_000,
+            TYPE_ORDER.get(item.track_type, 9),
+            item.source_index,
+            item.track_id,
+        )
+    )
+    output = report.get("output")
+    return DubRemuxPreview(tracks, Path(output) if output else None, str(report.get("command_text") or ""))
+
+
+def preview_dub_remux(
+    plan: DubRemuxPlan,
+    args: argparse.Namespace,
+    config_path: Path | None,
+    event_callback: Callable[[organizer.BatchRunEvent], None] | None = None,
+    cancel_callback: Callable[[], bool] | None = None,
+) -> DubRemuxPreview:
+    """Dry-run the Organizer on the merge to get the final names, flags, order and drops."""
+    args = copy.copy(args)
+    args.dry_run = True
+    args.skip_existing = False
+    args.report = False
+    args.report_dir = None
+    result = run_dub_remux(plan, args, config_path, event_callback=event_callback, cancel_callback=cancel_callback)
+    if result.cancelled:
+        raise organizer.OrganizerCancelled("Preview cancelled.")
+    report = result.reports[0] if result.reports else {}
+    if result.failures or report.get("status") not in {"dry-run"}:
+        raise DubRemuxError(str(report.get("message") or "The Organizer could not plan this merge."))
+    return preview_from_report(plan, report)
+
+
+def preview_lines(preview: DubRemuxPreview) -> list[str]:
+    lines = ["Final MKV:"]
+    for track in preview.tracks:
+        source = "remux" if track.source_index == REFERENCE_SOURCE else "dubs"
+        flags = f" [{', '.join(track.flags)}]" if track.flags else ""
+        if track.include:
+            position = (track.position + 1) if track.position is not None else "?"
+            name = track.name or track.codec
+            lines.append(f"  {position:>3}. {track.track_type:<9} {name}{flags} ({source} #{track.track_id})")
+        else:
+            label = track.original_name or organizer.language_display_name(track.language)
+            lines.append(f"    - {track.track_type:<9} {label} ({source} #{track.track_id}) left out: {track.reason}")
+    return lines
+
+
 def run_dub_remux(
     plan: DubRemuxPlan,
     args: argparse.Namespace,
@@ -271,7 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args, config_path = default_organizer_args()
     if options.output_dir:
         args.output_dir = options.output_dir
-    args.dry_run = bool(options.dry_run or options.analyze_only)
+    args.dry_run = bool(options.dry_run)
     mkvmerge = organizer.resolve_tool_path(
         args.mkvmerge, "mkvmerge", "MKVMERGE", organizer.common_mkvtoolnix_paths("mkvmerge.exe")
     )
@@ -291,6 +464,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     for line in plan_summary_lines(plan):
         print(line)
     if options.analyze_only:
+        try:
+            preview = preview_dub_remux(plan, args, config_path)
+        except (DubRemuxError, organizer.OrganizerError) as error:
+            print(f"\nCould not preview the final MKV: {error}", file=sys.stderr)
+            return 2
+        print()
+        for line in preview_lines(preview):
+            print(line)
         return 0 if result.usable else 1
     if not result.usable and not options.force:
         print("\nConfidence is too low to remux automatically. Re-run with --force to remux anyway.")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -1981,7 +1982,18 @@ def detect_audio_role(track: TrackInfo) -> str:
     return ""
 
 
+SING_ALONG_NAME_PATTERN = re.compile(r"\bsing[\s_.-]?along\b|\bkaraoke\b|\blyrics?\b")
+
+
+def subtitle_name_suggests_sing_along(track: TrackInfo) -> bool:
+    """Sing-along/karaoke/lyrics tracks are extras, not forced subtitles, whatever their size."""
+    name = remove_accents(str(track.original_name or "")).lower()
+    return bool(SING_ALONG_NAME_PATTERN.search(name))
+
+
 def detect_subtitle_role_hint(track: TrackInfo) -> str:
+    if subtitle_name_suggests_sing_along(track):
+        return "singalong"
     if has_commentary_flag(track):
         return "commentary"
     if has_hearing_impaired_flag(track):
@@ -3049,7 +3061,47 @@ def build_tracks(metadata: dict[str, Any], source_index: int = 0, source_path: P
     return tracks
 
 
+SUBTITLE_ANALYSIS_CACHE_FILES = 4
+_subtitle_analysis_cache: dict[tuple[str, int, int], dict[tuple[int, str], SubtitleAnalysis]] = {}
+
+
+def subtitle_analysis_cache_key(input_path: Path) -> tuple[str, int, int] | None:
+    try:
+        stat = input_path.stat()
+        return (str(input_path.resolve()), stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def clear_subtitle_analysis_cache() -> None:
+    _subtitle_analysis_cache.clear()
+
+
 def analyze_subtitle_sizes(input_path: Path, subtitles: list[TrackInfo], mkvextract: Path) -> None:
+    """Extract and measure subtitle tracks; reuses results for an unchanged file in this process.
+
+    A preview (dry run) followed by the real remux would otherwise read the whole file twice.
+    """
+    file_key = subtitle_analysis_cache_key(input_path)
+    cached = _subtitle_analysis_cache.get(file_key, {}) if file_key else {}
+    if subtitles and all((track.id, track.codec_id) in cached for track in subtitles):
+        for track in subtitles:
+            track.analysis = copy.deepcopy(cached[(track.id, track.codec_id)])
+        return
+
+    _extract_and_analyze_subtitles(input_path, subtitles, mkvextract)
+
+    if file_key:
+        entry = _subtitle_analysis_cache.pop(file_key, {})
+        for track in subtitles:
+            if track.analysis is not None:
+                entry[(track.id, track.codec_id)] = copy.deepcopy(track.analysis)
+        _subtitle_analysis_cache[file_key] = entry
+        while len(_subtitle_analysis_cache) > SUBTITLE_ANALYSIS_CACHE_FILES:
+            _subtitle_analysis_cache.pop(next(iter(_subtitle_analysis_cache)))
+
+
+def _extract_and_analyze_subtitles(input_path: Path, subtitles: list[TrackInfo], mkvextract: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="mkv_subs_") as temp_name:
         temp_dir = Path(temp_name)
         extracted_paths: dict[int, Path] = {}
@@ -5037,11 +5089,13 @@ def classify_subtitle_roles(
     smart_sub_detection: bool,
     drop_empty_subs: bool,
 ) -> None:
-    max_sizes = max_subtitle_sizes_by_language(subtitles)
-    max_pgs_events = max_pgs_metric_by_language(subtitles, "display_events")
-    max_pgs_display_seconds = max_pgs_metric_by_language(subtitles, "estimated_display_seconds")
-    max_pgs_payload_bytes = max_pgs_metric_by_language(subtitles, "ods_payload_bytes")
-    first_full_tracks = first_full_sized_track_by_language(subtitles, max_sizes)
+    # Sing-along/lyrics extras are not a measure of how long the full subtitles are.
+    size_references = [track for track in subtitles if not subtitle_name_suggests_sing_along(track)] or subtitles
+    max_sizes = max_subtitle_sizes_by_language(size_references)
+    max_pgs_events = max_pgs_metric_by_language(size_references, "display_events")
+    max_pgs_display_seconds = max_pgs_metric_by_language(size_references, "estimated_display_seconds")
+    max_pgs_payload_bytes = max_pgs_metric_by_language(size_references, "ods_payload_bytes")
+    first_full_tracks = first_full_sized_track_by_language(size_references, max_sizes)
     first_short_orders = first_short_subtitle_order_by_language(subtitles)
     timeline_similarity_by_track, text_similarity_by_track = comparison_to_primary_by_track(
         subtitles,
@@ -5074,10 +5128,11 @@ def classify_subtitle_roles(
             structural_commentary_by_track=structural_commentary_by_track,
         )
         track.forced = False
+        role_hint = detect_subtitle_role_hint(track)
         explicit_forced = (
             track.id in forced_subtitle_ids
             or has_forced_flag(track)
-            or detect_subtitle_role_hint(track) == "forced"
+            or role_hint == "forced"
         )
         inferred_forced_threshold = 80 if not explicit_forced else FORCED_SCORE_THRESHOLD
 
@@ -5089,6 +5144,9 @@ def classify_subtitle_roles(
                 else "empty subtitle; kept by --keep-empty-subs"
             )
             track.forced = False
+        elif role_hint == "singalong" and track.id not in forced_subtitle_ids:
+            track.role = "singalong"
+            track.role_reason = "original name says sing-along/lyrics; kept as a normal extra subtitle, never forced"
         elif (
             track.role_score.sdh >= SDH_SCORE_THRESHOLD
             and not explicit_forced
@@ -5135,6 +5193,9 @@ def subtitle_track_name(track: TrackInfo) -> str:
         return f"{base_name} (Commentary)"
     if track.role == "sdh":
         return f"{base_name} (SDH)"
+    if track.role == "singalong":
+        original_name = str(track.original_name or "").strip()
+        return original_name or f"{base_name} (Sing-Along)"
 
     return base_name
 
@@ -5283,6 +5344,8 @@ def subtitle_language_duplicate_role_key(track: TrackInfo, language_code: str) -
         return "commentary"
     if track.role == "sdh" and base_language_code(language_code) == "eng":
         return "sdh"
+    if track.role == "singalong":
+        return "singalong"
     return "normal"
 
 
@@ -5707,7 +5770,7 @@ def subtitle_sort_key(
 
     if is_forced_subtitle(track):
         role_group = 1
-    elif track.role == "commentary":
+    elif track.role in {"commentary", "singalong"}:
         role_group = 2
     else:
         role_group = 0
@@ -6495,6 +6558,8 @@ def plan_role_label(track: TrackInfo) -> str:
         return "commentary subtitle"
     if track.role == "forced":
         return "forced subtitle"
+    if track.role == "singalong":
+        return "sing-along subtitle"
     return track.role
 
 

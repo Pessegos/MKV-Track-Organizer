@@ -158,3 +158,47 @@ def test_main_window_opens_on_sync_dubs(qapp, tmp_path, monkeypatch) -> None:
         "Settings",
     ]
     window.close()
+
+
+def make_preview() -> dub_remux.DubRemuxPreview:
+    tracks = [
+        dub_remux.PreviewTrack(0, "video", 0, "und", "", "", "HEVC", True, True, False, ("Default",), "from the remux", 0),
+        dub_remux.PreviewTrack(0, "audio", 1, "en", "English - TrueHD Atmos 7.1", "English Atmos", "TrueHD", True, True,
+                               False, ("Default",), "from the remux", 1),
+        dub_remux.PreviewTrack(1, "audio", 2, "pt-PT", "Portuguese (Iberian) - E-AC-3 5.1", "Português", "E-AC-3", True,
+                               position=2, reason="new language"),
+        dub_remux.PreviewTrack(0, "subtitles", 5, "en", "English (Forced)", "English Forced", "PGS", True, True, True,
+                               ("Default", "Forced"), "from the remux", 3),
+        dub_remux.PreviewTrack(1, "subtitles", 9, "pt-PT", "Portuguese (Iberian) (Forced)", "Português [Forced]", "SRT",
+                               False, reason="empty subtitle"),
+    ]
+    return dub_remux.DubRemuxPreview(tracks, Path("/films/_sorted/remux.merged.mkv"))
+
+
+def test_page_shows_the_final_track_list_from_the_preview(qapp) -> None:
+    page = make_page()
+
+    page.show_result(make_result(), make_plan(), make_preview())
+
+    table = page.tracks_table
+    names = [table.item(row, 4).text() for row in range(table.rowCount())]
+    flags = [table.item(row, 5).text() for row in range(table.rowCount())]
+    assert names[:4] == ["HEVC", "English - TrueHD Atmos 7.1", "Portuguese (Iberian) - E-AC-3 5.1", "English (Forced)"]
+    assert flags[3] == "Default, Forced"
+    assert table.item(4, 0).checkState() == Qt.Unchecked
+    assert table.item(4, 7).text() == "empty subtitle"
+    assert table.item(4, 4).text() == "Português [Forced]"
+    assert "Name in the source file: English Atmos" in table.item(1, 4).toolTip()
+    assert page.output_label.text().endswith("remux.merged.mkv")
+
+
+def test_changing_a_track_after_the_preview_schedules_a_new_one(qapp) -> None:
+    page = make_page()
+    plan = make_plan()
+    page.show_result(make_result(), plan, make_preview())
+
+    page.tracks_table.item(4, 0).setCheckState(Qt.Checked)
+
+    assert plan.selection_overrides["1:subtitles:9"] is True
+    assert page._preview_timer.isActive()
+    page._preview_timer.stop()

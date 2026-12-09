@@ -113,6 +113,35 @@ def test_subtitle_analysis_uses_outputs_recovered_by_mkvextract(tmp_path: Path, 
     assert "recovered usable output" in capsys.readouterr().out
 
 
+def test_subtitle_analysis_is_reused_for_an_unchanged_file(tmp_path: Path, monkeypatch) -> None:
+    input_path = tmp_path / "source.mkv"
+    input_path.write_bytes(b"x")
+    calls: list[list[str]] = []
+
+    def fake_run(command, **_kwargs):
+        calls.append(command)
+        for spec in command[command.index(str(input_path)) + 1 :]:
+            Path(spec.split(":", 1)[1]).write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+        return m.subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+
+    first = subtitle_track(3)
+    m.analyze_subtitle_sizes(input_path, [first], Path("mkvextract"))
+    first.analysis.text_sample = "changed later by OCR"
+    second = subtitle_track(3)
+    m.analyze_subtitle_sizes(input_path, [second], Path("mkvextract"))
+
+    assert len(calls) == 1
+    assert second.analysis is not first.analysis
+    assert second.analysis.size_bytes == first.analysis.size_bytes
+    assert "Hello" in second.analysis.text_sample
+
+    input_path.write_bytes(b"changed file")
+    m.analyze_subtitle_sizes(input_path, [subtitle_track(3)], Path("mkvextract"))
+    assert len(calls) == 2
+
+
 def test_subtitle_analysis_rejects_mkvextract_warning_without_outputs(
     tmp_path: Path,
     monkeypatch,
@@ -1004,6 +1033,48 @@ def test_empty_subtitle_is_dropped_by_default() -> None:
     assert empty.role == "empty"
     assert empty.drop is True
     assert "Forced Empty" not in empty.suggested_name
+
+
+def test_sing_along_subtitles_are_never_forced_or_default() -> None:
+    full_english = pgs_subtitle_track(1, "eng", size_bytes=30_000_000, display_events=1200)
+    sing_along_english = pgs_subtitle_track(2, "eng", size_bytes=900_000, size_class="small", display_events=40)
+    sing_along_english.original_name = "Sing-Along"
+    sing_along_english.properties = {"forced_track": True}
+    full_french = pgs_subtitle_track(3, "fre", size_bytes=28_000_000, display_events=1150)
+    sing_along_french = pgs_subtitle_track(4, "fre", size_bytes=800_000, size_class="small", display_events=38)
+    sing_along_french.original_name = "French Sing Along"
+    subtitles = [full_english, sing_along_english, full_french, sing_along_french]
+
+    m.classify_subtitle_roles(
+        subtitles=subtitles,
+        audio_tracks=[],
+        forced_subtitle_ids=set(),
+        smart_sub_detection=True,
+        drop_empty_subs=True,
+    )
+    m.apply_default_flags([], [], subtitles)
+
+    for track in (sing_along_english, sing_along_french):
+        assert track.role == "singalong"
+        assert track.forced is False
+        assert track.default is False
+        assert "(Forced)" not in track.suggested_name
+    assert sing_along_english.suggested_name == "Sing-Along"
+    assert sing_along_french.suggested_name == "French Sing Along"
+    ordered = sorted(subtitles, key=m.subtitle_sort_key)
+    assert ordered.index(sing_along_english) > ordered.index(full_french)
+    assert m.subtitle_language_duplicate_key(sing_along_english) != m.subtitle_language_duplicate_key(full_english)
+
+
+def test_sing_along_hint_matches_common_names() -> None:
+    for name in ("Sing-Along", "sing along", "Singalong Songs", "Karaoke", "Lyrics", "Song lyrics"):
+        track = subtitle_track(1)
+        track.original_name = name
+        assert m.detect_subtitle_role_hint(track) == "singalong", name
+    for name in ("English", "Forced", "Singapore", "SDH"):
+        track = subtitle_track(1)
+        track.original_name = name
+        assert m.detect_subtitle_role_hint(track) != "singalong", name
 
 
 def test_mkvmerge_command_excludes_dropped_subtitles(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QPointF, QRectF, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -170,16 +170,38 @@ class ProbeWorker(QObject):
             self.failed.emit(str(error))
 
 
-class AnalysisWorker(QObject):
+class _OrganizerEvents:
+    """Forward Organizer batch events to a worker's log/progress signals."""
+
+    log: Signal
+    progress: Signal
+
+    def _event(self, event: organizer.BatchRunEvent) -> None:
+        if event.message:
+            self.log.emit(event.message)
+        if event.steps:
+            self.progress.emit(event.step, event.steps)
+
+
+class AnalysisWorker(_OrganizerEvents, QObject):
     log = Signal(str)
+    stage = Signal(str)
     progress = Signal(int, int)
-    completed = Signal(object, object)
+    completed = Signal(object, object, object)
     failed = Signal(str)
 
-    def __init__(self, settings: dub_sync.DubSyncSettings, mkvmerge: Path | None) -> None:
+    def __init__(
+        self,
+        settings: dub_sync.DubSyncSettings,
+        mkvmerge: Path | None,
+        args=None,
+        config_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self.settings = settings
         self.mkvmerge = mkvmerge
+        self.args = args
+        self.config_path = config_path
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -203,14 +225,30 @@ class AnalysisWorker(QObject):
                     organizer.load_metadata(self.mkvmerge, self.settings.reference_path),
                     organizer.load_metadata(self.mkvmerge, self.settings.source_path),
                 )
-            self.completed.emit(result, plan)
-        except dub_sync.core.AudioSyncCancelled:
+            preview = None
+            if plan is not None and self.args is not None:
+                self.stage.emit("Preparing the final track list…")
+                self.progress.emit(0, 0)
+                try:
+                    preview = dub_remux.preview_dub_remux(
+                        plan,
+                        self.args,
+                        self.config_path,
+                        event_callback=self._event,
+                        cancel_callback=lambda: self._cancelled,
+                    )
+                except organizer.OrganizerCancelled:
+                    raise
+                except Exception as error:  # noqa: BLE001 - the sync result is still useful
+                    self.log.emit(f"Could not preview the final track list: {error}")
+            self.completed.emit(result, plan, preview)
+        except (dub_sync.core.AudioSyncCancelled, organizer.OrganizerCancelled):
             self.failed.emit("Analysis cancelled.")
         except Exception as error:  # noqa: BLE001 - reported to the user
             self.failed.emit(f"{error}\n\n{traceback.format_exc()}" if not isinstance(error, dub_sync.core.AudioSyncError) else str(error))
 
 
-class RemuxWorker(QObject):
+class PreviewWorker(_OrganizerEvents, QObject):
     log = Signal(str)
     progress = Signal(int, int)
     completed = Signal(object)
@@ -226,11 +264,39 @@ class RemuxWorker(QObject):
     def cancel(self) -> None:
         self._cancelled = True
 
-    def _event(self, event: organizer.BatchRunEvent) -> None:
-        if event.message:
-            self.log.emit(event.message)
-        if event.steps:
-            self.progress.emit(event.step, event.steps)
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.completed.emit(
+                dub_remux.preview_dub_remux(
+                    self.plan,
+                    self.args,
+                    self.config_path,
+                    event_callback=self._event,
+                    cancel_callback=lambda: self._cancelled,
+                )
+            )
+        except organizer.OrganizerCancelled:
+            self.failed.emit("Cancelled.")
+        except Exception as error:  # noqa: BLE001 - reported to the user
+            self.failed.emit(f"Could not preview the final track list: {error}")
+
+
+class RemuxWorker(_OrganizerEvents, QObject):
+    log = Signal(str)
+    progress = Signal(int, int)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, plan: dub_remux.DubRemuxPlan, args, config_path: Path | None) -> None:
+        super().__init__()
+        self.plan = plan
+        self.args = args
+        self.config_path = config_path
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     @Slot()
     def run(self) -> None:
@@ -453,7 +519,7 @@ class PageServices:
     status: Callable[[str], None] = lambda _message: None
 
 
-TRACK_COLUMNS = ["Keep", "From", "Type", "Language", "Name", "Codec", "Why"]
+TRACK_COLUMNS = ["Keep", "From", "Type", "Language", "Name", "Flags", "Codec", "Why"]
 
 
 class DubSyncPage(QWidget):
@@ -466,7 +532,12 @@ class DubSyncPage(QWidget):
         self.source_media: dub_sync.MediaInfo | None = None
         self.result: dub_sync.DubSyncResult | None = None
         self.plan: dub_remux.DubRemuxPlan | None = None
+        self.preview: dub_remux.DubRemuxPreview | None = None
         self.output_path: Path | None = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(700)
+        self._preview_timer.timeout.connect(self._refresh_preview)
         self._thread: QThread | None = None
         self._worker: QObject | None = None
         self._populating_tracks = False
@@ -551,8 +622,9 @@ class DubSyncPage(QWidget):
         # Step 3 ---------------------------------------------------------------
         tracks_card, tracks = card("Tracks in the new MKV", "3")
         self.tracks_hint = QLabel(
-            "Video, audio and subtitles from the remux are kept. Dubs the remux does not have are added "
-            "and shifted by the sync correction. Untick anything you do not want."
+            "The tracks in the order, names and flags the new MKV will have. Dubs the remux does not have "
+            "are added and shifted by the sync correction; tracks left out are listed at the end. "
+            "Tick or untick anything you want to change."
         )
         self.tracks_hint.setObjectName("mutedLabel")
         self.tracks_hint.setWordWrap(True)
@@ -710,6 +782,8 @@ class DubSyncPage(QWidget):
     def _clear_result(self) -> None:
         self.result = None
         self.plan = None
+        self.preview = None
+        self._preview_timer.stop()
         self.chart.set_result(None)
         self.verdict.setText("Not checked yet")
         self._set_verdict_style("verdictPending")
@@ -743,10 +817,21 @@ class DubSyncPage(QWidget):
         self.progress.setRange(0, 0)
         self._set_status("Checking sync across the film…")
         settings = dub_sync.DubSyncSettings(self.reference_media.path, self.source_media.path)
-        worker = AnalysisWorker(settings, mkvmerge)
+        args, config_path = self._organizer_args()
+        worker = AnalysisWorker(settings, mkvmerge, args, config_path)
         worker.log.connect(self._append_log)
+        worker.stage.connect(self._set_status)
         worker.progress.connect(self._progress)
         self._start(worker, self._analysis_completed, self._task_failed)
+
+    def _organizer_args(self, dry_run: bool = True):
+        """Organizer settings for this merge: the user's defaults plus this page's output folder."""
+        args, config_path = self.services.organizer_args()
+        if args is None:
+            return None, config_path
+        args.dry_run = dry_run
+        dub_remux.configure_output(args, self.output_path.parent if self.output_path else None)
+        return args, config_path
 
     @Slot(int, int)
     def _progress(self, value: int, total: int) -> None:
@@ -756,15 +841,29 @@ class DubSyncPage(QWidget):
         self.progress.setRange(0, total)
         self.progress.setValue(value)
 
-    @Slot(object, object)
-    def _analysis_completed(self, result: dub_sync.DubSyncResult, plan: dub_remux.DubRemuxPlan | None) -> None:
+    @Slot(object, object, object)
+    def _analysis_completed(
+        self,
+        result: dub_sync.DubSyncResult,
+        plan: dub_remux.DubRemuxPlan | None,
+        preview: dub_remux.DubRemuxPreview | None,
+    ) -> None:
         self.progress.setRange(0, 1)
         self.progress.setValue(1)
-        self.show_result(result, plan)
+        self.show_result(result, plan, preview)
 
-    def show_result(self, result: dub_sync.DubSyncResult, plan: dub_remux.DubRemuxPlan | None) -> None:
+    def show_result(
+        self,
+        result: dub_sync.DubSyncResult,
+        plan: dub_remux.DubRemuxPlan | None,
+        preview: dub_remux.DubRemuxPreview | None = None,
+    ) -> None:
         self.result = result
         self.plan = plan
+        self.preview = preview
+        if preview is not None and preview.output_path is not None:
+            self.output_path = preview.output_path
+            self.output_label.setText(f"Output: {self.output_path}")
         self.verdict.setText(f"{CONFIDENCE_TEXT.get(result.confidence, result.confidence)}\n{result.confidence_score}/100")
         self._set_verdict_style(
             {"high": "verdictHigh", "medium": "verdictMedium"}.get(result.confidence, "verdictLow")
@@ -778,9 +877,12 @@ class DubSyncPage(QWidget):
         for line in dub_sync.summary_lines(result):
             self._append_log(line)
         if plan is not None:
-            self._populate_tracks(plan)
+            self._populate_tracks(plan, preview)
             for line in dub_remux.plan_summary_lines(plan):
                 self._append_log(line)
+            if preview is not None:
+                for line in dub_remux.preview_lines(preview):
+                    self._append_log(line)
         if result.correction is None:
             self._set_status("No reliable sync was found. Check that both files are the same film and edition.")
         elif result.usable:
@@ -819,41 +921,87 @@ class DubSyncPage(QWidget):
 
     # -- step 3 -------------------------------------------------------------
 
-    def _populate_tracks(self, plan: dub_remux.DubRemuxPlan) -> None:
+    def _populate_tracks(
+        self,
+        plan: dub_remux.DubRemuxPlan,
+        preview: dub_remux.DubRemuxPreview | None = None,
+    ) -> None:
         self._populating_tracks = True
-        type_order = {"video": 0, "audio": 1, "subtitles": 2}
-        rows = sorted(
-            (decision for decision in plan.decisions if decision.track_type != "video" or decision.include),
-            key=lambda item: (type_order.get(item.track_type, 9), item.source_index),
-        )
+        rows = self._preview_rows(preview) if preview is not None else self._plan_rows(plan)
+        muted = QBrush(QColor(self.chart.colors.get("muted", DEFAULT_COLORS["muted"])))
         self.tracks_table.setRowCount(len(rows))
-        for row, decision in enumerate(rows):
+        for row, (key, include, values, tooltips) in enumerate(rows):
             keep = QTableWidgetItem()
             keep.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            keep.setCheckState(Qt.Checked if decision.include else Qt.Unchecked)
-            keep.setData(Qt.UserRole, (decision.source_index, decision.track_type, decision.track_id))
-            if decision.track_type == "video":
+            keep.setCheckState(Qt.Checked if include else Qt.Unchecked)
+            keep.setData(Qt.UserRole, key)
+            if key[1] == "video":
                 keep.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            language = ""
-            if decision.track_type != "video" and decision.language:
-                language = organizer.language_display_name(decision.language)
-            values = [
-                "Remux" if decision.source_index == dub_remux.REFERENCE_SOURCE else "Dubs",
-                {"subtitles": "Subtitle"}.get(decision.track_type, decision.track_type.capitalize()),
-                language,
-                decision.name,
-                decision.codec,
-                decision.reason,
-            ]
             self.tracks_table.setItem(row, 0, keep)
             for column, value in enumerate(values, start=1):
                 item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                if not decision.include:
-                    item.setForeground(QBrush(QColor(self.chart.colors.get("muted", DEFAULT_COLORS["muted"]))))
+                item.setToolTip(tooltips.get(column, value))
+                if not include:
+                    item.setForeground(muted)
                 self.tracks_table.setItem(row, column, item)
         self._fit_table_height()
         self._populating_tracks = False
+
+    @staticmethod
+    def _source_label(source_index: int) -> str:
+        return "Remux" if source_index == dub_remux.REFERENCE_SOURCE else "Dubs"
+
+    @staticmethod
+    def _type_label(track_type: str) -> str:
+        return {"subtitles": "Subtitle"}.get(track_type, track_type.capitalize())
+
+    @staticmethod
+    def _language_label(track_type: str, language: str) -> str:
+        if track_type == "video" or not language:
+            return ""
+        return organizer.language_display_name(language)
+
+    def _plan_rows(self, plan: dub_remux.DubRemuxPlan) -> list[tuple]:
+        type_order = {"video": 0, "audio": 1, "subtitles": 2}
+        decisions = sorted(
+            (decision for decision in plan.decisions if decision.track_type != "video" or decision.include),
+            key=lambda item: (type_order.get(item.track_type, 9), item.source_index),
+        )
+        rows = []
+        for decision in decisions:
+            values = [
+                self._source_label(decision.source_index),
+                self._type_label(decision.track_type),
+                self._language_label(decision.track_type, decision.language),
+                decision.name,
+                "",
+                decision.codec,
+                decision.reason,
+            ]
+            key = (decision.source_index, decision.track_type, decision.track_id)
+            rows.append((key, decision.include, values, {}))
+        return rows
+
+    def _preview_rows(self, preview: dub_remux.DubRemuxPreview) -> list[tuple]:
+        rows = []
+        for track in preview.tracks:
+            if track.track_type == "video" and not track.include:
+                continue
+            name = track.name or (track.codec if track.track_type == "video" else "")
+            tooltips = {}
+            if track.original_name and track.original_name != name:
+                tooltips[4] = f"{name}\nName in the source file: {track.original_name}"
+            values = [
+                self._source_label(track.source_index),
+                self._type_label(track.track_type),
+                self._language_label(track.track_type, track.language),
+                name if track.include else (track.original_name or name),
+                ", ".join(track.flags),
+                track.codec,
+                track.reason,
+            ]
+            rows.append((track.key, track.include, values, tooltips))
+        return rows
 
     def _fit_table_height(self) -> None:
         table = self.tracks_table
@@ -869,7 +1017,47 @@ class DubSyncPage(QWidget):
         if not key:
             return
         source_index, track_type, track_id = key
-        self.plan.set_included(source_index, track_type, track_id, item.checkState() == Qt.Checked)
+        include = item.checkState() == Qt.Checked
+        self.plan.set_included(source_index, track_type, track_id, include)
+        muted = QBrush(QColor(self.chart.colors.get("muted", DEFAULT_COLORS["muted"])))
+        normal = self.tracks_table.palette().text()
+        for column in range(1, self.tracks_table.columnCount()):
+            cell = self.tracks_table.item(item.row(), column)
+            if cell is not None:
+                cell.setForeground(normal if include else muted)
+        if self.preview is not None:
+            self._set_status("Updating the final track list…")
+            self._preview_timer.start()
+
+    def _refresh_preview(self) -> None:
+        if self.plan is None:
+            return
+        if self.busy:
+            self._preview_timer.start()
+            return
+        args, config_path = self._organizer_args()
+        if args is None:
+            return
+        self.progress.setRange(0, 0)
+        worker = PreviewWorker(self.plan, args, config_path)
+        worker.log.connect(self._append_log)
+        self._start(worker, self._preview_completed, self._preview_failed)
+
+    @Slot(object)
+    def _preview_completed(self, preview: dub_remux.DubRemuxPreview) -> None:
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1)
+        self.preview = preview
+        if self.plan is not None:
+            self._populate_tracks(self.plan, preview)
+        self._set_status("Track list updated. Press Create MKV when ready.")
+
+    @Slot(str)
+    def _preview_failed(self, message: str) -> None:
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self._set_status(message.strip().splitlines()[0] if message.strip() else "Could not update the track list.")
+        self._append_log(message)
 
     # -- remux --------------------------------------------------------------
 
@@ -889,10 +1077,19 @@ class DubSyncPage(QWidget):
             )
             if answer != QMessageBox.Yes:
                 return
-        args, config_path = self.services.organizer_args()
-        args.dry_run = False
-        args.output_dir = self.output_path.parent if self.output_path else None
-        args.output_suffix = ""
+        self._preview_timer.stop()
+        args, config_path = self._organizer_args(dry_run=False)
+        if self.output_path is not None and self.output_path.exists():
+            answer = QMessageBox.question(
+                self,
+                "Replace the existing MKV?",
+                f"{self.output_path.name} already exists in {self.output_path.parent}.\n\nReplace it?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+            args.overwrite = True
         self.progress.setRange(0, 0)
         self._set_status("Creating the MKV…")
         worker = RemuxWorker(self.plan, args, config_path)
