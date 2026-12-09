@@ -139,6 +139,9 @@ def plan_dub_remux(
 ) -> DubRemuxPlan:
     reference_tracks = organizer.build_tracks(reference_metadata, REFERENCE_SOURCE, Path(reference_path))
     source_tracks = organizer.build_tracks(source_metadata, DUB_SOURCE, Path(source_path))
+    organizer.apply_counterpart_language_variants([*reference_tracks, *source_tracks])
+    for track in (*reference_tracks, *source_tracks):
+        track.language = track.output_language
     reference_audio = [track for track in reference_tracks if track.type == "audio"]
     reference_subtitles = [track for track in reference_tracks if track.type == "subtitles"]
     reference_audio_languages = {track.language for track in reference_audio if not _is_commentary(track)}

@@ -2802,3 +2802,45 @@ def test_normalize_ocr_output_moves_from_work_dir(tmp_path: Path) -> None:
     assert m.normalize_ocr_output(cache_dir, sup_path, expected_srt, work_dir)
     assert expected_srt.read_text(encoding="utf-8") == "hello"
     assert not stray_srt.exists()
+
+
+def test_bare_language_next_to_a_regional_variant_becomes_the_other_variant() -> None:
+    brazilian = audio_track(1, "pt-BR")
+    portuguese = audio_track(2, "pt")
+    portuguese_description = audio_track(3, "por", original_name="Audio Description")
+    latin_spanish = audio_track(4, "es-419")
+    spanish = audio_track(5, "es")
+    french = audio_track(6, "fr")  # no French variant in the file: unchanged
+    for track in (brazilian, portuguese, portuguese_description, latin_spanish, spanish, french):
+        track.output_language = m.normalize_language_code(track.language)
+    other_file = audio_track(7, "pt")
+    other_file.source_index = 1
+    other_file.output_language = "por"
+
+    changed = m.apply_counterpart_language_variants(
+        [brazilian, portuguese, portuguese_description, latin_spanish, spanish, french, other_file]
+    )
+
+    assert {track.id for track in changed} == {2, 3, 5}
+    assert portuguese.output_language == "pt-PT"
+    assert portuguese.language_name == m.language_display_name("pt-PT")
+    assert portuguese_description.output_language == "pt-PT"
+    assert spanish.output_language == "es-ES"
+    assert french.output_language == "fre"
+    assert brazilian.output_language == "pt-BR"
+    assert other_file.output_language == "por"
+
+
+def test_bare_language_is_left_alone_when_both_variants_exist() -> None:
+    tracks = [audio_track(1, "pt-BR"), audio_track(2, "pt-PT"), audio_track(3, "pt")]
+    for track in tracks:
+        track.output_language = m.normalize_language_code(track.language)
+
+    assert m.apply_counterpart_language_variants(tracks) == []
+    assert tracks[2].output_language == "por"
+
+
+def test_regional_language_order_is_the_default() -> None:
+    args = m.build_parser({}).parse_args([])
+
+    assert args.language_order_style == "regional"

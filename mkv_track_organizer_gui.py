@@ -1040,7 +1040,7 @@ class MainWindow(QMainWindow):
     }
     LANGUAGE_ORDER_STYLE_HELP = {
         "custom": "Uses the active language-code order shown below and saved with Organizer profiles.",
-        "default": "Uses the existing organizer order rules.",
+        "default": "English first, then the other languages by name.",
         "regional": "Groups languages by broad regions, with Europe before Americas and Asia.",
     }
     REGIONAL_ORDER_HELP = {
@@ -1205,7 +1205,7 @@ class MainWindow(QMainWindow):
         self.audio_name_style_combo.addItem("Language + format", "language-format")
         self.audio_name_style_combo.addItem("Keep existing", "keep")
         self.language_order_style_combo = QComboBox()
-        self.language_order_style_combo.addItem("Default", "default")
+        self.language_order_style_combo.addItem("Alphabetical", "default")
         self.language_order_style_combo.addItem("Regional", "regional")
         self.language_order_style_combo.addItem("Custom", "custom")
         self.regional_order_combo = QComboBox()
@@ -3502,7 +3502,7 @@ class MainWindow(QMainWindow):
                 return False
             config["language_order_style"] = "custom"
         elif config.get("language_order_style") == "custom":
-            config["language_order_style"] = "default"
+            config.pop("language_order_style", None)
 
         path = self._config_file_path()
         try:

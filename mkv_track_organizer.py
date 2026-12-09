@@ -887,6 +887,14 @@ LANGUAGE_NAME_HINTS = (
 )
 
 
+# A file that tags one regional variant and leaves another track of the same language bare
+# (Disney+ rips: "pt-BR" next to plain "pt") almost always means the bare one is the other variant.
+COUNTERPART_LANGUAGE_VARIANTS = {
+    "por": {"pt-BR": "pt-PT", "pt-PT": "pt-BR"},
+    "spa": {"es-419": "es-ES", "es-ES": "es-419"},
+    "fre": {"fr-CA": "fr-FR", "fr-FR": "fr-CA"},
+}
+
 DEFAULT_LANGUAGE_VARIANTS = {
     "fre": "fr-FR",
     "chi": "zh-Hant",
@@ -4512,6 +4520,37 @@ def count_subtitles_by_variant_base_language(subtitles: list[TrackInfo]) -> dict
     return counts
 
 
+def apply_counterpart_language_variants(tracks: Iterable[TrackInfo]) -> list[TrackInfo]:
+    """Tag bare-language tracks with the other regional variant when their file already has one.
+
+    Works per file and per track type: a file with Portuguese audio tagged "pt-BR" and another
+    tagged only "pt" gets the second one relabelled "pt-PT". Nothing changes when the file has
+    no variant, or more than one, of that language. Returns the tracks that changed.
+    """
+    groups: dict[tuple[int, str, str], list[TrackInfo]] = {}
+    for track in tracks:
+        if track.type not in {"audio", "subtitles"}:
+            continue
+        base = base_language_code(track.output_language)
+        if base in COUNTERPART_LANGUAGE_VARIANTS:
+            groups.setdefault((track.source_index, track.type, base), []).append(track)
+
+    changed: list[TrackInfo] = []
+    for (_source_index, _track_type, base), group in groups.items():
+        variants = {track.output_language for track in group if track.output_language in LANGUAGE_VARIANT_BASES}
+        bare = [track for track in group if normalize_language_code(track.output_language) == base]
+        if len(variants) != 1 or not bare:
+            continue
+        counterpart = COUNTERPART_LANGUAGE_VARIANTS[base].get(next(iter(variants)))
+        if not counterpart:
+            continue
+        for track in bare:
+            track.output_language = counterpart
+            track.language_name = language_display_name(counterpart)
+            changed.append(track)
+    return changed
+
+
 def apply_default_language_variants(subtitles: list[TrackInfo]) -> None:
     counts = count_subtitles_by_base_language(subtitles)
 
@@ -7624,6 +7663,7 @@ def process_file(
     if not videos and not audio_tracks and not subtitles:
         raise OrganizerError("No video/audio/subtitle tracks found in this Matroska file.")
 
+    apply_counterpart_language_variants([*audio_tracks, *subtitles])
     apply_subtitle_language_overrides(subtitles, args.subtitle_language_overrides)
     apply_track_delay_overrides(audio_tracks, subtitles, args.audio_delay_overrides, args.subtitle_delay_overrides)
     if args.detect_language_variants:
@@ -8021,6 +8061,7 @@ def process_merged_inputs(
     for track in videos:
         track.drop = track.source_index != primary_video_source_index
 
+    apply_counterpart_language_variants([*audio_tracks, *subtitles])
     apply_subtitle_language_overrides(subtitles, args.subtitle_language_overrides)
     apply_track_delay_overrides(audio_tracks, subtitles, args.audio_delay_overrides, args.subtitle_delay_overrides)
     if args.detect_language_variants:
@@ -8451,10 +8492,11 @@ def build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Argu
     parser.add_argument(
         "--language-order-style",
         choices=sorted(LANGUAGE_ORDER_STYLES),
-        default=default("language_order_style", "default"),
+        default=default("language_order_style", "regional"),
         help=(
-            "Track language ordering style: default=existing order rules, "
-            "regional=group languages by broad regions with Europe before Americas and Asia. Default: default."
+            "Track language ordering style: default=English first, then by language name; "
+            "regional=English first, then languages grouped by region with Europe before Americas and Asia; "
+            "custom=--custom-language-order. Default: regional."
         ),
     )
     parser.add_argument(

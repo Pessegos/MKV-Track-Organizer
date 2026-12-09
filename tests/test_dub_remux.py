@@ -224,3 +224,21 @@ def test_preview_reports_organizer_errors(monkeypatch) -> None:
         assert "boom" in str(error)
     else:
         raise AssertionError("expected DubRemuxError")
+
+
+def test_plan_reads_a_bare_portuguese_dub_as_european_when_brazilian_is_tagged() -> None:
+    reference = {"tracks": REFERENCE["tracks"] + [track(6, "audio", "pt-PT", "Português", "AC-3")]}
+    dubs = {
+        "tracks": [
+            track(0, "video", codec="AVC"),
+            track(1, "audio", "pt", "Portuguese"),
+            track(2, "audio", "pt-BR", "Português (Brasil)"),
+        ]
+    }
+
+    result = dub_remux.plan_dub_remux(Path("remux.mkv"), Path("dubs.mkv"), CORRECTION, reference, dubs)
+
+    decisions = {decision.track_id: decision for decision in result.decisions if decision.source_index == dub_remux.DUB_SOURCE}
+    assert decisions[1].language == "pt-PT"
+    assert decisions[1].include is False
+    assert decisions[2].include is True
