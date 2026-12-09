@@ -154,7 +154,7 @@ def plan_dub_remux(
                     track.original_name,
                     track.codec,
                     True,
-                    "from the reference remux",
+                    "from the remux",
                 )
             )
 
@@ -163,29 +163,29 @@ def plan_dub_remux(
             plan.decisions.append(
                 TrackDecision(
                     DUB_SOURCE, track.id, "video", track.language, track.original_name, track.codec, False,
-                    "video comes from the reference remux",
+                    "video comes from the remux",
                 )
             )
             continue
         if track.type == "audio":
-            include, reason = True, "dub"
+            include, reason = True, "new language"
             base = organizer.base_language_code(track.language)
             if _is_description(track) and not keep_audio_description:
                 include, reason = False, "audio description"
             elif _is_commentary(track):
-                include, reason = False, "commentary from the dub source"
+                include, reason = False, "commentary"
             elif not keep_duplicate_languages and original_language and base == original_language:
-                include, reason = False, "original language is already in the reference"
+                include, reason = False, "original language, the remux already has it"
             elif not keep_duplicate_languages and track.language in reference_audio_languages:
-                include, reason = False, "same language is already in the reference"
+                include, reason = False, "the remux already has this language"
             plan.decisions.append(
                 TrackDecision(DUB_SOURCE, track.id, "audio", track.language, track.original_name, track.codec, include, reason)
             )
             continue
         if track.type == "subtitles":
-            include, reason = True, "subtitle from the dub source"
+            include, reason = True, "new subtitle"
             if not keep_duplicate_languages and (track.language, _subtitle_kind(track)) in reference_subtitle_keys:
-                include, reason = False, "same subtitle is already in the reference"
+                include, reason = False, "the remux already has this subtitle"
             plan.decisions.append(
                 TrackDecision(
                     DUB_SOURCE, track.id, "subtitles", track.language, track.original_name, track.codec, include, reason

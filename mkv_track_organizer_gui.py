@@ -80,6 +80,7 @@ except ModuleNotFoundError as error:
 import mkv_track_organizer as organizer
 import makemkv_batch as makemkv
 import audio_sync
+import dub_sync_page
 from app_metadata import APP_DESCRIPTION, APP_NAME, APP_VERSION, DOCUMENTATION_URL, ISSUES_URL
 
 
@@ -1843,10 +1844,20 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.theme_combo)
         self.statusBar().addPermanentWidget(self.progress_label)
         self.statusBar().addPermanentWidget(self.progress, 1)
+        self.organizer_tab = organizer_tab
+        self.dub_sync_page = dub_sync_page.DubSyncPage(
+            dub_sync_page.PageServices(
+                organizer_args=self._load_default_args,
+                other_task_running=self._workflow_is_running,
+                status=self.statusBar().showMessage,
+            )
+        )
+        self.tabs.addTab(self.dub_sync_page, style.standardIcon(QStyle.SP_MediaPlay), "Sync dubs")
         self.tabs.addTab(organizer_tab, style.standardIcon(QStyle.SP_FileIcon), "Organizer")
-        self.tabs.addTab(self._build_config_tab(), style.standardIcon(QStyle.SP_FileDialogDetailedView), "Config")
-        self.tabs.addTab(self._build_audio_sync_tab(), style.standardIcon(QStyle.SP_MediaSeekForward), "Audio Sync")
         self.tabs.addTab(self._build_makemkv_tab(), style.standardIcon(QStyle.SP_DirOpenIcon), "MakeMKV Batch")
+        self.tabs.addTab(self._build_audio_sync_tab(), style.standardIcon(QStyle.SP_MediaSeekForward), "Manual sync")
+        self.tabs.addTab(self._build_config_tab(), style.standardIcon(QStyle.SP_FileDialogDetailedView), "Settings")
+        self.tabs.setCurrentWidget(self.dub_sync_page)
         self.setCentralWidget(self.tabs)
 
         file_button.clicked.connect(self.choose_file)
@@ -3001,8 +3012,91 @@ class MainWindow(QMainWindow):
                 color: {palette['muted']};
                 border-top: 1px solid {palette['border']};
             }}
+            QFrame#card {{
+                background: {palette['panel']};
+                border: 1px solid {palette['border']};
+                border-radius: 8px;
+            }}
+            QFrame#card QLabel, QFrame#card QCheckBox {{
+                background: transparent;
+            }}
+            QLabel#pageTitle {{
+                font-size: 17pt;
+                font-weight: 700;
+                color: {palette['title']};
+            }}
+            QLabel#cardTitle {{
+                font-size: 11.5pt;
+                font-weight: 600;
+                color: {palette['title']};
+            }}
+            QLabel#stepBadge {{
+                background: {palette['primary']};
+                color: #ffffff;
+                border-radius: 12px;
+                font-weight: 700;
+            }}
+            QLabel#fieldTitle {{
+                font-weight: 600;
+                color: {palette['title']};
+            }}
+            QLabel#mutedLabel {{
+                color: {palette['muted']};
+            }}
+            QLabel#metricValue {{
+                font-size: 14pt;
+                font-weight: 600;
+                color: {palette['title']};
+            }}
+            QLabel#verdictPending, QLabel#verdictHigh, QLabel#verdictMedium, QLabel#verdictLow {{
+                border-radius: 8px;
+                padding: 8px 14px;
+                font-size: 11pt;
+                font-weight: 700;
+            }}
+            QLabel#verdictPending {{
+                background: {palette['button']};
+                color: {palette['muted']};
+                border: 1px solid {palette['border']};
+            }}
+            QLabel#verdictHigh {{
+                background: {palette['good_bg']};
+                color: {palette['good_text']};
+                border: 1px solid {palette['good_border']};
+            }}
+            QLabel#verdictMedium {{
+                background: {palette['warn_bg']};
+                color: {palette['warn_text']};
+                border: 1px solid {palette['warn_border']};
+            }}
+            QLabel#verdictLow {{
+                background: {palette['danger_bg']};
+                color: {palette['danger_text']};
+                border: 1px solid {palette['danger_border']};
+            }}
+            QScrollArea, QWidget#pageBody {{
+                background: {palette['window']};
+            }}
+            QWidget#metric {{
+                background: transparent;
+            }}
             """
         )
+        if hasattr(self, "dub_sync_page"):
+            self.dub_sync_page.set_chart_colors(
+                {
+                    "panel": palette["panel"],
+                    "field": palette["field"],
+                    "text": palette["text"],
+                    "muted": palette["muted"],
+                    "border": palette["border"],
+                    "grid": palette["grid"],
+                    "primary": palette["primary"],
+                    "good": palette["progress"],
+                    "warn": palette["warn_text"],
+                    "bad": palette["danger_text"],
+                }
+            )
         self._refresh_status_styles()
 
     def _theme_palette(self, theme: str) -> dict[str, str]:
@@ -3038,6 +3132,12 @@ class MainWindow(QMainWindow):
                 "danger_pressed": "#fecdd3",
                 "progress_bg": "#e8edf3",
                 "progress": "#16a34a",
+                "good_bg": "#ecfdf3",
+                "good_border": "#86efac",
+                "good_text": "#166534",
+                "warn_bg": "#fffbeb",
+                "warn_border": "#fcd34d",
+                "warn_text": "#92400e",
             }
         return {
             "window": "#101418",
@@ -3070,6 +3170,12 @@ class MainWindow(QMainWindow):
             "danger_pressed": "#5b2631",
             "progress_bg": "#222b36",
             "progress": "#2fb170",
+            "good_bg": "#13291f",
+            "good_border": "#2f6b4b",
+            "good_text": "#8ee6b5",
+            "warn_bg": "#2e2513",
+            "warn_border": "#7a5a1c",
+            "warn_text": "#f5c86a",
         }
 
     def _apply_combo_help(self, combo: QComboBox, help_by_key: dict[str, str]) -> None:
@@ -4657,7 +4763,7 @@ class MainWindow(QMainWindow):
         self.add_input_paths([source_path])
         self.audio_delays_edit.setText(delay_text)
         self.subtitle_delays_edit.setText(subtitle_delay_text)
-        self.tabs.setCurrentIndex(0)
+        self.tabs.setCurrentWidget(self.organizer_tab)
         self._append_audio_sync_organizer_delay_summary(self.audio_sync_result, delay_text, subtitle_delay_text)
         self.append_audio_sync_summary_line("Run Preview or Run in Organizer to remux with those synchronized tracks.")
         self.statusBar().showMessage("Audio Sync correction prepared in Organizer")
@@ -4906,7 +5012,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self._set_progress_label("Idle")
         self.statusBar().showMessage("All tabs reset")
-        self.tabs.setCurrentIndex(0)
+        self.tabs.setCurrentWidget(self.dub_sync_page)
 
     def _reset_organizer_tab(self) -> None:
         self._invalidate_organizer_preview_plan()
@@ -8241,6 +8347,7 @@ class MainWindow(QMainWindow):
             or (self.makemkv_worker_thread and self.makemkv_worker_thread.isRunning())
             or (self.audio_sync_worker_thread and self.audio_sync_worker_thread.isRunning())
             or (self.dependency_install_thread and self.dependency_install_thread.isRunning())
+            or (getattr(self, "dub_sync_page", None) is not None and self.dub_sync_page.busy)
         )
 
     def _other_workflow_is_running(self) -> bool:
@@ -8331,7 +8438,8 @@ class MainWindow(QMainWindow):
         makemkv_running = self.makemkv_worker_thread and self.makemkv_worker_thread.isRunning()
         audio_sync_running = self.audio_sync_worker_thread and self.audio_sync_worker_thread.isRunning()
         audio_sync_probe_running = self.audio_sync_probe_thread and self.audio_sync_probe_thread.isRunning()
-        if organizer_running or makemkv_running or audio_sync_running or audio_sync_probe_running:
+        dub_sync_running = self.dub_sync_page.busy
+        if organizer_running or makemkv_running or audio_sync_running or audio_sync_probe_running or dub_sync_running:
             answer = QMessageBox.question(
                 self,
                 "Close",
