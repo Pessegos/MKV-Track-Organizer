@@ -1104,6 +1104,94 @@ def test_parse_track_delay_overrides_rejects_bad_input() -> None:
         raise AssertionError("Expected OrganizerError")
 
 
+def test_parse_track_delay_overrides_accepts_file_specific_keys_and_ratios() -> None:
+    overrides = m.parse_track_delay_overrides("1:2:-1200,1001/1000, 1:3:+40, 4:10", "--audio-delays")
+
+    assert overrides[(1, 2)].delay_ms == -1200
+    assert overrides[(1, 2)].stretch_factor == 1001 / 1000
+    assert overrides[(1, 3)] == 40
+    assert overrides[4] == 10
+
+
+def test_track_delay_overrides_only_touch_the_requested_merge_source() -> None:
+    remux_audio = audio_track(1)
+    dub_audio = audio_track(1, "por", "E-AC-3", "A_EAC3")
+    dub_audio.source_index = 1
+    remux_subtitle = subtitle_track(2)
+    dub_subtitle = subtitle_track(2, "por")
+    dub_subtitle.source_index = 1
+
+    m.apply_track_delay_overrides(
+        [remux_audio, dub_audio],
+        [remux_subtitle, dub_subtitle],
+        {(1, 1): m.TrackSyncCorrection(-1200, 1.001)},
+        {(1, 2): m.TrackSyncCorrection(-1200, 1.001)},
+    )
+
+    assert remux_audio.delay_ms == 0
+    assert remux_audio.sync_stretch_factor is None
+    assert remux_subtitle.delay_ms == 0
+    assert dub_audio.delay_ms == -1200
+    assert dub_audio.sync_stretch_factor == 1.001
+    assert dub_subtitle.delay_ms == -1200
+
+
+def test_track_delay_overrides_reject_plain_ids_shared_by_merge_sources() -> None:
+    remux_audio = audio_track(1)
+    dub_audio = audio_track(1, "por")
+    dub_audio.source_index = 1
+
+    try:
+        m.apply_track_delay_overrides([remux_audio, dub_audio], [], {1: 100}, {})
+    except m.OrganizerError as error:
+        assert "more than one input file" in str(error)
+    else:
+        raise AssertionError("Expected OrganizerError")
+    assert remux_audio.delay_ms == 0
+    assert dub_audio.delay_ms == 0
+
+
+def test_track_delay_overrides_accept_plain_id_unique_to_one_merge_source() -> None:
+    remux_audio = audio_track(1)
+    dub_audio = audio_track(4, "por")
+    dub_audio.source_index = 1
+
+    m.apply_track_delay_overrides([remux_audio, dub_audio], [], {4: 250}, {})
+
+    assert remux_audio.delay_ms == 0
+    assert dub_audio.delay_ms == 250
+
+
+def test_mkvmerge_command_places_merge_sync_before_the_dub_file(tmp_path: Path) -> None:
+    remux_audio = audio_track(1)
+    remux_audio.suggested_name = "TrueHD Atmos 7.1"
+    dub_audio = audio_track(1, "por", "E-AC-3", "A_EAC3")
+    dub_audio.source_index = 1
+    dub_audio.order = 100001
+    dub_audio.suggested_name = "Portuguese E-AC-3 5.1"
+    m.apply_track_delay_overrides(
+        [remux_audio, dub_audio],
+        [],
+        {(1, 1): m.TrackSyncCorrection(-1200, 1.001)},
+        {},
+    )
+
+    remux_path = tmp_path / "remux.mkv"
+    dubs_path = tmp_path / "dubs.mkv"
+    command = m.build_mkvmerge_command(
+        mkvmerge=Path("mkvmerge"),
+        input_path=[remux_path, dubs_path],
+        output_path=tmp_path / "out.mkv",
+        videos=[video_track(0)],
+        audio_tracks=[remux_audio, dub_audio],
+        subtitles=[],
+    )
+
+    sync_positions = [index for index, value in enumerate(command) if value == "--sync"]
+    assert [command[index + 1] for index in sync_positions] == ["1:-1200,1.001"]
+    assert command.index(str(remux_path)) < sync_positions[0] < command.index(str(dubs_path))
+
+
 def test_mkvmerge_command_applies_audio_and_subtitle_delays(tmp_path: Path) -> None:
     audio = audio_track(1)
     subtitle = subtitle_track(2, "eng", "large")

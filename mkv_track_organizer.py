@@ -2705,14 +2705,22 @@ def parse_subtitle_language_overrides(
     return overrides
 
 
-def parse_track_delay_overrides(raw_value: str | None, option_name: str) -> dict[int, TrackSyncCorrection]:
+TrackDelayKey = int | tuple[int, int]
+
+
+def parse_track_delay_overrides(raw_value: str | None, option_name: str) -> dict[TrackDelayKey, TrackSyncCorrection]:
+    """Parse ``TRACK:DELAY[,STRETCH]`` or ``FILE:TRACK:DELAY[,STRETCH]`` entries.
+
+    Plain ``TRACK`` keys are returned as ints. File-specific keys use the
+    mkvmerge-style input file position and are returned as ``(file, track)``.
+    """
     if not raw_value:
         return {}
 
-    overrides: dict[int, TrackSyncCorrection] = {}
-    stretch_number = r"(?:\d+\.\d*|\.\d+)"
+    overrides: dict[TrackDelayKey, TrackSyncCorrection] = {}
+    stretch_number = r"(?:\d+\.\d*|\.\d+|\d+\s*/\s*\d+(?:\.\d+)?)"
     entry_pattern = re.compile(
-        rf"(\d+)\s*[:=]\s*([+-]?\d+)(?:ms)?(?:\s*,\s*({stretch_number}))?",
+        rf"(?:(\d+)\s*:\s*)?(\d+)\s*[:=]\s*([+-]?\d+)(?:ms)?(?:\s*,\s*({stretch_number}))?",
         re.IGNORECASE,
     )
     matches = list(entry_pattern.finditer(raw_value))
@@ -2720,28 +2728,51 @@ def parse_track_delay_overrides(raw_value: str | None, option_name: str) -> dict
     if not matches or re.sub(r"[,;\s]+", "", remainder):
         raise OrganizerError(
             f"Invalid delay override in {option_name}: {raw_value}. "
-            "Expected TRACK_ID:DELAY_MS[,STRETCH], for example 2:150, 5:-250, or 7:+69,1.001."
+            "Expected [FILE:]TRACK_ID:DELAY_MS[,STRETCH], for example 2:150, 5:-250, "
+            "7:+69,1.001, or 1:2:-1200,1001/1000 for track 2 of the second input file."
         )
 
     for match in matches:
-        track_id = int(match.group(1))
-        delay_ms = int(match.group(2))
-        stretch_factor = float(match.group(3)) if match.group(3) is not None else None
-        if stretch_factor is not None:
-            if not math.isfinite(stretch_factor) or stretch_factor <= 0:
-                raise OrganizerError(
-                    f"Invalid stretch factor in {option_name}: {match.group(3)!r}."
-                )
+        file_index = int(match.group(1)) if match.group(1) is not None else None
+        track_id = int(match.group(2))
+        delay_ms = int(match.group(3))
+        stretch_factor = parse_stretch_factor(match.group(4), option_name) if match.group(4) is not None else None
         correction = TrackSyncCorrection(delay_ms, stretch_factor)
-        existing_delay = overrides.get(track_id)
+        key: TrackDelayKey = (file_index, track_id) if file_index is not None else track_id
+        existing_delay = overrides.get(key)
         if existing_delay is not None and existing_delay != correction:
             raise OrganizerError(
-                f"Track {track_id} has conflicting delay overrides in {option_name}: "
+                f"Track {format_track_delay_key(key)} has conflicting delay overrides in {option_name}: "
                 f"{format_track_sync_correction(existing_delay)} and {format_track_sync_correction(correction)}."
             )
-        overrides[track_id] = correction
+        overrides[key] = correction
 
     return overrides
+
+
+def parse_stretch_factor(raw_value: str, option_name: str) -> float:
+    text = re.sub(r"\s+", "", raw_value)
+    try:
+        if "/" in text:
+            numerator_text, denominator_text = text.split("/", 1)
+            numerator = float(numerator_text)
+            denominator = float(denominator_text)
+            if denominator == 0:
+                raise ValueError("zero denominator")
+            value = numerator / denominator
+        else:
+            value = float(text)
+    except ValueError as error:
+        raise OrganizerError(f"Invalid stretch factor in {option_name}: {raw_value!r}.") from error
+    if not math.isfinite(value) or value <= 0:
+        raise OrganizerError(f"Invalid stretch factor in {option_name}: {raw_value!r}.")
+    return value
+
+
+def format_track_delay_key(key: TrackDelayKey) -> str:
+    if isinstance(key, tuple):
+        return f"{key[0]}:{key[1]}"
+    return str(key)
 
 
 def coerce_track_sync_correction(value: TrackSyncCorrection | int | None) -> TrackSyncCorrection:
@@ -2787,34 +2818,74 @@ def apply_subtitle_language_overrides(subtitles: list[TrackInfo], overrides: dic
 def apply_track_delay_overrides(
     audio_tracks: list[TrackInfo],
     subtitles: list[TrackInfo],
-    audio_delays: dict[int, TrackSyncCorrection | int],
-    subtitle_delays: dict[int, TrackSyncCorrection | int],
+    audio_delays: dict[TrackDelayKey, TrackSyncCorrection | int],
+    subtitle_delays: dict[TrackDelayKey, TrackSyncCorrection | int],
 ) -> None:
-    audio_ids = {track.id for track in audio_tracks}
-    subtitle_ids = {track.id for track in subtitles}
-
-    missing_audio_ids = sorted(set(audio_delays) - audio_ids)
-    if missing_audio_ids:
-        raise OrganizerError(
-            "IDs provided in --audio-delays do not exist as audio tracks: "
-            + ", ".join(str(track_id) for track_id in missing_audio_ids)
-        )
-
-    missing_subtitle_ids = sorted(set(subtitle_delays) - subtitle_ids)
-    if missing_subtitle_ids:
-        raise OrganizerError(
-            "IDs provided in --subtitle-delays do not exist as subtitle tracks: "
-            + ", ".join(str(track_id) for track_id in missing_subtitle_ids)
-        )
+    audio_resolved = resolve_track_delay_overrides(audio_tracks, audio_delays, "--audio-delays", "audio tracks")
+    subtitle_resolved = resolve_track_delay_overrides(
+        subtitles,
+        subtitle_delays,
+        "--subtitle-delays",
+        "subtitle tracks",
+    )
 
     for track in audio_tracks:
-        correction = coerce_track_sync_correction(audio_delays.get(track.id))
+        correction = coerce_track_sync_correction(audio_resolved.get((track.source_index, track.id)))
         track.delay_ms = correction.delay_ms
         track.sync_stretch_factor = correction.stretch_factor
     for track in subtitles:
-        correction = coerce_track_sync_correction(subtitle_delays.get(track.id))
+        correction = coerce_track_sync_correction(subtitle_resolved.get((track.source_index, track.id)))
         track.delay_ms = correction.delay_ms
         track.sync_stretch_factor = correction.stretch_factor
+
+
+def resolve_track_delay_overrides(
+    tracks: list[TrackInfo],
+    overrides: dict[TrackDelayKey, TrackSyncCorrection | int],
+    option_name: str,
+    track_label: str,
+) -> dict[tuple[int, int], TrackSyncCorrection | int]:
+    """Map delay overrides to ``(source_index, track_id)``.
+
+    A plain track ID is only accepted when exactly one input source has a track
+    with that ID; otherwise a merged remux would silently delay tracks from the
+    wrong file.
+    """
+    available = {(track.source_index, track.id) for track in tracks}
+    sources_by_id: dict[int, set[int]] = {}
+    for source_index, track_id in available:
+        sources_by_id.setdefault(track_id, set()).add(source_index)
+
+    resolved: dict[tuple[int, int], TrackSyncCorrection | int] = {}
+    missing: list[str] = []
+    ambiguous: list[str] = []
+    for key, correction in overrides.items():
+        if isinstance(key, tuple):
+            if key in available:
+                resolved[key] = correction
+            else:
+                missing.append(format_track_delay_key(key))
+            continue
+
+        sources = sources_by_id.get(int(key), set())
+        if not sources:
+            missing.append(str(key))
+        elif len(sources) > 1:
+            ambiguous.append(str(key))
+        else:
+            resolved[(next(iter(sources)), int(key))] = correction
+
+    if missing:
+        raise OrganizerError(
+            f"IDs provided in {option_name} do not exist as {track_label}: " + ", ".join(sorted(missing))
+        )
+    if ambiguous:
+        raise OrganizerError(
+            f"IDs provided in {option_name} exist in more than one input file: "
+            + ", ".join(sorted(ambiguous))
+            + ". Use FILE:TRACK_ID:DELAY_MS, for example 1:2:-1200, so only the intended file is delayed."
+        )
+    return resolved
 
 
 def require_tool(path: Path | None, description: str) -> None:
@@ -8453,13 +8524,20 @@ def build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Argu
         "--audio-delays",
         default=default("audio_delays", ""),
         metavar="ID:MS[,ID:MS]",
-        help="Apply audio track delays in milliseconds. Example: --audio-delays 1:150,2:-250",
+        help=(
+            "Apply audio track delays in milliseconds, optionally with a linear stretch. "
+            "Examples: --audio-delays 1:150,2:-250 or, when merging, 1:2:-1200,1001/1000 "
+            "(input file 1, track 2)."
+        ),
     )
     parser.add_argument(
         "--subtitle-delays",
         default=default("subtitle_delays", ""),
         metavar="ID:MS[,ID:MS]",
-        help="Apply subtitle track delays in milliseconds. Example: --subtitle-delays 5:-250",
+        help=(
+            "Apply subtitle track delays in milliseconds, optionally with a linear stretch. "
+            "Examples: --subtitle-delays 5:-250 or, when merging, 1:5:-1200,1001/1000."
+        ),
     )
     parser.add_argument(
         "--analyze-sub-sizes",
