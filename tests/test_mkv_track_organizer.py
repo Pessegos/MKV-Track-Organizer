@@ -2831,6 +2831,28 @@ def test_bare_language_next_to_a_regional_variant_becomes_the_other_variant() ->
     assert other_file.output_language == "por"
 
 
+def test_subtitles_are_left_to_the_subtitle_variant_checks() -> None:
+    latin = subtitle_track(4, "es-419")
+    latin.original_name = "Spanish (Latin American)"
+    sing_along = subtitle_track(7, "spa")
+    sing_along.original_name = "Spanish (Sing-Along)"
+    french = subtitle_track(3, "fre")
+
+    assert m.apply_counterpart_language_variants([latin, sing_along, french]) == []
+    assert sing_along.output_language == "spa"
+
+
+def test_variant_named_only_in_the_track_name_still_counts_for_audio() -> None:
+    brazilian = audio_track(1, "pt-BR", original_name="Portuguese (Brazil)")
+    portuguese = audio_track(2, "pt", original_name="Portuguese")
+    for track in (brazilian, portuguese):
+        track.output_language = m.normalize_language_code(track.language)
+
+    m.apply_counterpart_language_variants([brazilian, portuguese])
+
+    assert portuguese.output_language == "pt-PT"
+
+
 def test_bare_language_is_left_alone_when_both_variants_exist() -> None:
     tracks = [audio_track(1, "pt-BR"), audio_track(2, "pt-PT"), audio_track(3, "pt")]
     for track in tracks:

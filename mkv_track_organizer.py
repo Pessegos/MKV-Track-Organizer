@@ -4521,15 +4521,17 @@ def count_subtitles_by_variant_base_language(subtitles: list[TrackInfo]) -> dict
 
 
 def apply_counterpart_language_variants(tracks: Iterable[TrackInfo]) -> list[TrackInfo]:
-    """Tag bare-language tracks with the other regional variant when their file already has one.
+    """Give a bare-language audio track the other regional variant when its file already has one.
 
-    Works per file and per track type: a file with Portuguese audio tagged "pt-BR" and another
-    tagged only "pt" gets the second one relabelled "pt-PT". Nothing changes when the file has
-    no variant, or more than one, of that language. Returns the tracks that changed.
+    Works per file: a file with Portuguese audio marked Brazilian (by its tag or its name) and
+    another Portuguese audio with no region gets the second one relabelled "pt-PT". Nothing
+    changes when the file has no variant, or more than one, of that language. Subtitles are left
+    to the subtitle checks, because a short extra (sing-along, forced) shares the full track's
+    variant. Returns the tracks that changed.
     """
     groups: dict[tuple[int, str, str], list[TrackInfo]] = {}
     for track in tracks:
-        if track.type not in {"audio", "subtitles"}:
+        if track.type != "audio":
             continue
         base = base_language_code(track.output_language)
         if base in COUNTERPART_LANGUAGE_VARIANTS:
