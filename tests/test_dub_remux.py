@@ -44,6 +44,7 @@ CORRECTION = dub_sync.SyncCorrection(-801, Fraction(1001, 1000))
 
 
 def plan(**options) -> dub_remux.DubRemuxPlan:
+    options.setdefault("keep_compatible_copies", False)  # covered by its own tests below
     return dub_remux.plan_dub_remux(Path("remux.mkv"), Path("dubs.mkv"), CORRECTION, REFERENCE, DUBS, **options)
 
 
@@ -242,3 +243,48 @@ def test_plan_reads_a_bare_portuguese_dub_as_european_when_brazilian_is_tagged()
     assert decisions[1].language == "pt-PT"
     assert decisions[1].include is False
     assert decisions[2].include is True
+
+
+def test_plan_keeps_one_compatible_english_copy_when_the_remux_has_only_lossless_audio() -> None:
+    reference = {
+        "tracks": [
+            track(0, "video", codec="AVC"),
+            track(1, "audio", "en", "DTS-HD MA 5.1", "DTS-HD Master Audio", default_track=True, audio_channels=6),
+            track(2, "audio", "en", "Commentary", "AC-3", audio_channels=2),
+        ]
+    }
+    dubs = {
+        "tracks": [
+            track(0, "video", codec="AVC"),
+            track(1, "audio", "en", "English", "AAC", audio_channels=2),
+            track(2, "audio", "en", "English", "E-AC-3", audio_channels=6),
+            track(3, "audio", "en", "English Audio Description", "E-AC-3", flag_visual_impaired=True, audio_channels=6),
+            track(4, "audio", "pt", "Portuguese", "E-AC-3", audio_channels=6),
+        ]
+    }
+
+    result = dub_remux.plan_dub_remux(Path("remux.mkv"), Path("dubs.mkv"), CORRECTION, reference, dubs)
+    decisions = {d.track_id: d for d in result.decisions if d.source_index == dub_remux.DUB_SOURCE}
+
+    assert decisions[2].include is True
+    assert decisions[2].reason == "compatible copy; the remux has only DTS-HD MA"
+    assert decisions[1].include is False
+    assert decisions[3].include is False
+    assert decisions[4].include is True
+    assert "1:2:" in result.audio_delays
+
+    without = dub_remux.plan_dub_remux(
+        Path("remux.mkv"), Path("dubs.mkv"), CORRECTION, reference, dubs, keep_compatible_copies=False
+    )
+    assert {d.track_id: d.include for d in without.decisions if d.source_index == dub_remux.DUB_SOURCE}[2] is False
+
+
+def test_plan_adds_no_copy_when_the_remux_already_has_a_compatible_track() -> None:
+    reference = {
+        "tracks": REFERENCE["tracks"] + [track(7, "audio", "en", "English Dolby Digital 5.1", "AC-3", audio_channels=6)]
+    }
+
+    result = dub_remux.plan_dub_remux(Path("remux.mkv"), Path("dubs.mkv"), CORRECTION, reference, DUBS)
+
+    assert dub_decisions(result)[1] is False
+    assert dub_decisions(dub_remux.plan_dub_remux(Path("remux.mkv"), Path("dubs.mkv"), CORRECTION, REFERENCE, DUBS))[1]

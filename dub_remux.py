@@ -121,6 +121,55 @@ def _subtitle_kind(track: organizer.TrackInfo) -> str:
     return "full"
 
 
+# Codecs nearly every TV, phone, browser and streaming app can play or pass through.
+COMPATIBLE_AUDIO_CODECS = ("E-AC-3 Atmos", "E-AC-3", "AC-3", "AAC")
+
+
+def _is_compatible_audio(track: organizer.TrackInfo) -> bool:
+    return organizer.audio_codec_label(track) in COMPATIBLE_AUDIO_CODECS
+
+
+def _compatible_copies(
+    reference_audio: Sequence[organizer.TrackInfo],
+    source_audio: Sequence[organizer.TrackInfo],
+    original_language: str,
+) -> dict[int, str]:
+    """Dub tracks worth keeping as a compatible copy, with the reason.
+
+    When the remux has a language only in DTS/TrueHD/PCM/FLAC, many TVs and apps cannot play it.
+    The best AC-3/E-AC-3/AAC dub track in that language is kept next to it.
+    """
+
+    def language_key(track: organizer.TrackInfo) -> str:
+        base = organizer.base_language_code(track.language)
+        return base if base == original_language else track.language
+
+    remux_labels: dict[str, list[str]] = {}
+    for track in reference_audio:
+        if not _is_commentary(track) and not _is_description(track):
+            remux_labels.setdefault(language_key(track), []).append(organizer.audio_codec_label(track) or track.codec)
+    best: dict[str, organizer.TrackInfo] = {}
+    for track in source_audio:
+        key = language_key(track)
+        labels = remux_labels.get(key)
+        if not labels or any(label in COMPATIBLE_AUDIO_CODECS for label in labels):
+            continue
+        if _is_description(track) or _is_commentary(track) or not _is_compatible_audio(track):
+            continue
+        rank = (track.channels or 0, -COMPATIBLE_AUDIO_CODECS.index(organizer.audio_codec_label(track)), -track.order)
+        current = best.get(key)
+        if current is None or rank > (
+            current.channels or 0,
+            -COMPATIBLE_AUDIO_CODECS.index(organizer.audio_codec_label(current)),
+            -current.order,
+        ):
+            best[key] = track
+    return {
+        track.id: f"compatible copy; the remux has only {' / '.join(dict.fromkeys(remux_labels[key]))}"
+        for key, track in best.items()
+    }
+
+
 def _original_language(reference_audio: Sequence[organizer.TrackInfo]) -> str:
     main = next((track for track in reference_audio if track.default and not _is_commentary(track)), None)
     main = main or next((track for track in reference_audio if not _is_commentary(track)), None)
@@ -136,6 +185,7 @@ def plan_dub_remux(
     *,
     keep_duplicate_languages: bool = False,
     keep_audio_description: bool = False,
+    keep_compatible_copies: bool = True,
 ) -> DubRemuxPlan:
     reference_tracks = organizer.build_tracks(reference_metadata, REFERENCE_SOURCE, Path(reference_path))
     source_tracks = organizer.build_tracks(source_metadata, DUB_SOURCE, Path(source_path))
@@ -147,6 +197,11 @@ def plan_dub_remux(
     reference_audio_languages = {track.language for track in reference_audio if not _is_commentary(track)}
     reference_subtitle_keys = {(track.language, _subtitle_kind(track)) for track in reference_subtitles}
     original_language = _original_language(reference_audio)
+    compatible_copies = (
+        _compatible_copies(reference_audio, [track for track in source_tracks if track.type == "audio"], original_language)
+        if keep_compatible_copies
+        else {}
+    )
 
     plan = DubRemuxPlan(Path(reference_path), Path(source_path), correction)
     for track in reference_tracks:
@@ -180,9 +235,13 @@ def plan_dub_remux(
                 include, reason = False, "audio description"
             elif _is_commentary(track):
                 include, reason = False, "commentary"
-            elif not keep_duplicate_languages and original_language and base == original_language:
+            elif keep_duplicate_languages:
+                pass
+            elif track.id in compatible_copies:
+                reason = compatible_copies[track.id]
+            elif original_language and base == original_language:
                 include, reason = False, "original language, the remux already has it"
-            elif not keep_duplicate_languages and track.language in reference_audio_languages:
+            elif track.language in reference_audio_languages:
                 include, reason = False, "the remux already has this language"
             plan.decisions.append(
                 TrackDecision(DUB_SOURCE, track.id, "audio", track.language, track.original_name, track.codec, include, reason)
@@ -427,6 +486,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--keep-duplicate-languages", action="store_true")
     parser.add_argument("--keep-audio-description", action="store_true")
+    parser.add_argument(
+        "--no-compatible-copy",
+        action="store_true",
+        help="Do not keep an AC-3/E-AC-3/AAC dub track for languages the remux has only in DTS/TrueHD.",
+    )
     parser.add_argument("--points", type=int, default=36, help="Number of fine sampling points.")
     options = parser.parse_args(argv)
 
@@ -466,6 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         organizer.load_metadata(mkvmerge, options.source),
         keep_duplicate_languages=options.keep_duplicate_languages,
         keep_audio_description=options.keep_audio_description,
+        keep_compatible_copies=not options.no_compatible_copy,
     )
     print()
     for line in plan_summary_lines(plan):
